@@ -94,7 +94,7 @@ class ModelConfig:
     sink_window_decode_capped: bool = False
     # Hybrid compressed attention (DeepSeek-V4). ``compress_ratios`` is a
     # per-layer schedule naming which attention branch each layer runs, using
-    # the same 0 / 4 / 128 encoding the reference implementation accepts (see
+    # the compression ratios in the checkpoint (see
     # ``_COMPRESS_RATIO_LAYER_TYPES``). It is a list or the ``"[...]"`` string
     # form the checkpoint ships. The remaining fields size the branches: a
     # compressed layer attends over its local window plus a pool of one entry
@@ -105,6 +105,8 @@ class ModelConfig:
     compress_ratios: object = None
     index_topk: int = 0
     index_n_heads: int = 0
+    kv_source_layer_ids: list[int] | None = None  # V4.1 compressed-cache producers.
+    index_source_layer_ids: list[int] | None = None  # V4.1 reuses these layers' selections.
     index_head_dim: int = 0
     attn_sliding_window: int = 0
     # DeepSeek-V4's grouped low-rank output projection (``o_groups`` groups of
@@ -649,6 +651,9 @@ class InferenceRequestConfig:
     # batch the step is launch-bound; CUDA-graph capture shrinks this. Added to
     # every decode/mixed step. 0 = ignore (pure kernel-compute model).
     decode_step_overhead_us: float = 0.0
+    # Optional measured eager-prefill dispatch and GPU compute profile.
+    prefill_step_profile: dict[str, float] | None = None
+    des_graph_round_profile: dict | None = None
     # Per-kernel launch latency (microseconds) for the small-tensor launch-bound
     # floor used by the pure-simulate (GPU-free) decode path. A decode step
     # issues ~``kernels_per_layer`` kernels per layer plus a handful for the
@@ -1293,6 +1298,14 @@ def parse_compress_ratios(model_config) -> list | None:
         return None
 
 
+def supported_compress_ratios(model_config) -> list[int] | None:
+    """Compression schedule understood by the latency model and the kernel reports."""
+    sched = parse_compress_ratios(model_config)
+    index_sources = getattr(model_config, "index_source_layer_ids", None)
+    known_ratios = {0, 1, 2} if index_sources is not None else _COMPRESS_RATIO_LAYER_TYPES
+    return sched if sched and all(cr in known_ratios for cr in sched) else None
+
+
 def hybrid_attention_scale(model_config, context_len: int) -> float | None:
     """Fraction of dense attention cost under a per-layer compression schedule.
 
@@ -1321,11 +1334,10 @@ def hybrid_attention_scale(model_config, context_len: int) -> float | None:
     of dense against the 0.15 floor, a 9.6x over-read, while at the 8k the floor
     was set against it is only 1.7x and does not show.
     """
-    sched = parse_compress_ratios(model_config)
+    sched = supported_compress_ratios(model_config)
     if not sched:
         return None
-    if any(cr not in _COMPRESS_RATIO_LAYER_TYPES for cr in sched):
-        return None
+    index_sources = getattr(model_config, "index_source_layer_ids", None)
     ctx = int(context_len or 0)
     if ctx <= 0:
         return None
@@ -1378,18 +1390,19 @@ def hybrid_attention_scale(model_config, context_len: int) -> float | None:
 
     local = min(ctx, window) if window > 0 else ctx
     total = 0.0
-    for cr in sched:
-        kind = _COMPRESS_RATIO_LAYER_TYPES[cr]
-        if kind == "sliding_attention":
+    for layer, cr in enumerate(sched):
+        if cr == 0:
             total += local * main_per_entry
             continue
         pool = ctx / cr
-        if kind == "heavily_compressed_attention":
+        if _COMPRESS_RATIO_LAYER_TYPES.get(cr) == "heavily_compressed_attention":
             # Full visibility over the pool, and no indexer to select with.
             total += (local + pool) * main_per_entry
         else:
             selected = min(topk, pool) if topk > 0 else pool
-            total += (local + selected) * main_per_entry + pool * idx_per_entry
+            total += (local + selected) * main_per_entry
+            if index_sources is None or layer in index_sources:
+                total += pool * idx_per_entry
     return total / (len(sched) * ctx * main_per_entry)
 
 
@@ -1545,6 +1558,11 @@ class InferenceCollectiveConfig:
     """
 
     enabled: bool = True
+    # vLLM PP1, fully expert-parallel prefill: local attention TP reductions
+    # and, when DP spans engines, variable-size gather/scatter dispatch.
+    vllm_prefill_collectives: bool = False
+    # Payload-to-service curves measured for the eager vLLM TP backend.
+    prefill_tp_ar_profile: dict[str, object] | None = None
     # Algorithm override for the TP AllReduce / EP AllToAll. ``auto`` lets the
     # collective model pick the fastest; otherwise force a specific algorithm.
     tp_allreduce_algo: str = "auto"  # auto | ring | one_shot | two_shot | hierarchical

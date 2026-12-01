@@ -60,6 +60,7 @@ from .collectives import (
     InferenceCollectiveModel,
     deepep_overlap_efficiency,
 )
+from .step_cost import GraphRoundProfile, PrefillStepProfile
 
 
 def _usable_packed_probe(packed, seq_rate_ms_per_tok=0.0, seq_cost_at=None):
@@ -328,6 +329,8 @@ class PhaseForwardTimes:
     quant_ms: float = 0.0
     # Explicit communication (exposed, i.e. after overlap) for this forward.
     comm: CommBreakdown = field(default_factory=CommBreakdown)
+    # Per-rank effective attention scores for the eager-prefill correction.
+    attention_work: float = 0.0
 
     @property
     def total_ms(self) -> float:
@@ -458,6 +461,12 @@ class InferencePerformanceProjector:
         pool_benchmarks=None,
     ):
         self.cfg = inference_config
+        prefill_profile = inference_config.request_config.prefill_step_profile
+        self._prefill_profile = PrefillStepProfile(**prefill_profile) if prefill_profile else None
+        round_profile = inference_config.request_config.des_graph_round_profile
+        self._graph_round_profile = GraphRoundProfile(**round_profile) if round_profile else None
+        if self._graph_round_profile is not None and inference_config.request_config.cudagraph_mode != "full":
+            raise ValueError("DES graph round profile requires full CUDA graphs")
         self._args_ref = args
         from .ceiling import check_bound
 
@@ -2852,7 +2861,9 @@ class InferencePerformanceProjector:
             ms += mlp.elementwise_forward_time(batch, q_len)
         return ms
 
-    def _forward_times(self, batch: int, q_len: int, phase: str, kv_len: int) -> PhaseForwardTimes:
+    def _forward_times(
+        self, batch: int, q_len: int, phase: str, kv_len: int, *, tp_local_decode_rows: int = 0
+    ) -> PhaseForwardTimes:
         lm = self._lm
         # Sliding-window / local attention: cap the KV length each attention
         # layer reads at the window (blended across windowed/full layers for
@@ -3166,6 +3177,7 @@ class InferencePerformanceProjector:
                 )
 
         comm = CommBreakdown()
+        embedding_tp_ar = 0.0
         if self._comm is not None:
             # Feature B: explicit, knob-driven communication model with a
             # batch-dependent compute/comm overlap. The exposed comm is hidden
@@ -3185,6 +3197,19 @@ class InferencePerformanceProjector:
             moe_tp_ar = new_tp_ar * (
                 _moe_tp_allreduce_count(self._view) / _dense_tp_allreduce_count(self._view)
             )
+            if (
+                phase == "prefill"
+                and has_moe
+                and self._cc.vllm_prefill_collectives
+                and self._comm.ep == self._comm.tp
+                and self._comm.pp == 1
+            ):
+                moe_tp_ar, new_ep_a2a = self._comm.vllm_prefill_moe_collectives_ms(batch, q_len)
+                if self._comm.uses_prefill_tp_ar_profile:
+                    moe_tp_ar, embedding_tp_ar = self._comm.profiled_prefill_tp_ar_ms(
+                        batch, q_len, tp_local_decode_rows, self._n_dense + self._n_moe
+                    )
+                    new_tp_ar = moe_tp_ar
 
             # Whether the expert All-to-All is hidden is a property of the
             # engine, not of the arithmetic sitting next to it. Hiding it
@@ -3225,7 +3250,9 @@ class InferencePerformanceProjector:
 
             # TP-AR appears in both layer types; charge each at its own exposure.
             comm.tp_allreduce_ms = (
-                self._n_dense * new_tp_ar * keep_dense + self._n_moe * moe_tp_ar * keep_moe_ar
+                self._n_dense * new_tp_ar * keep_dense
+                + self._n_moe * moe_tp_ar * keep_moe_ar
+                + embedding_tp_ar
             )
             comm.ep_a2a_ms = self._n_moe * ep_a2a_exposed
             pp_keep = keep_moe_ar if has_moe else keep_dense
@@ -3250,7 +3277,7 @@ class InferencePerformanceProjector:
         if not fuse_all:
             layers += int(mc.num_layers or 0) * self._attn_res_ms(batch, q_len)
 
-        emb = _safe_forward(lm.sub_profilers.get("embedding"), batch, q_len)
+        emb = _safe_forward(lm.sub_profilers.get("embedding"), batch, q_len) + embedding_tp_ar
         # The final LayerNorm is element-wise and not separately timed by the
         # profiler (training does not measure it either) — treat as ~0.
         fnorm = 0.0
@@ -3292,6 +3319,14 @@ class InferencePerformanceProjector:
                 f"  quant={quant_ms:.3f} comm={comm.total_ms:.3f}"
             )
 
+        attention_work = 0.0
+        if phase == "prefill":
+            dp = max(1, int(getattr(view_mp, "attention_data_parallel_size", 1) or 1))
+            local_tp = max(1, view_mp.tensor_model_parallel_size // dp)
+            local_batch = (batch + dp - 1) // dp
+            heads = max(1, int(mc.num_attention_heads or 1) // local_tp)
+            attention_work = local_batch * q_len * kv_len * heads * sparse_scale * (1.0 - lin_frac)
+
         return PhaseForwardTimes(
             layers_ms=layers,
             embedding_ms=emb,
@@ -3302,6 +3337,7 @@ class InferencePerformanceProjector:
             dense_layer_ms=dense_fwd,
             moe_layer_ms=moe_fwd,
             comm=comm,
+            attention_work=attention_work,
         )
 
     # -- prefill ---------------------------------------------------------------
@@ -3380,12 +3416,19 @@ class InferencePerformanceProjector:
         per_forward = self._decode_step_overhead_ms() + self._decode_occupancy_ms()
         scale = self._prefill_rate_scale()
 
+        def forward(tokens: int, kv_len: int) -> float:
+            ft = self._forward_times(batch, tokens, "prefill", kv_len)
+            if self._prefill_profile is not None and not self._measured_mode:
+                cost = self._profiled_prefill_step_ms(ft, scale)
+            else:
+                cost = ft.total_ms * scale + per_forward
+            return self._fused(cost, batch, tokens)
+
         chunk = int(self.cfg.request_config.chunked_prefill_size or 0)
         if chunk <= 0 or chunk >= new_tokens:
             # Single forward over the ``new_tokens`` suffix; attention context is
             # the full prompt (``input_len``) since it also reads the cached KV.
-            ft = self._forward_times(batch, new_tokens, "prefill", input_len)
-            return self._fused(ft.total_ms * scale + per_forward, batch, new_tokens) + fetch_ms
+            return forward(new_tokens, input_len) + fetch_ms
 
         # Chunked prefill: each chunk attends to all preceding context. The
         # cached prefix is already resident, so chunking starts after it.
@@ -3394,10 +3437,44 @@ class InferencePerformanceProjector:
         while processed < input_len:
             this = min(chunk, input_len - processed)
             kv_len = processed + this
-            ft = self._forward_times(batch, this, "prefill", kv_len)
-            total += self._fused(ft.total_ms * scale + per_forward, batch, this)
+            total += forward(this, kv_len)
             processed += this
         return total + fetch_ms
+
+    def mixed_dispatch_floor_ms(self) -> float:
+        """Critical-rank host cadence for eager rounds with both attention TP and DP."""
+        rates = self._graph_round_profile.mixed_tp_dp_host_us_per_launch
+        mp = self.cfg.model_parallel_config
+        dp = mp.attention_data_parallel_size
+        host_us = rates.get(mp.expert_model_parallel_size, 0.0)
+        if not host_us or dp <= 1 or mp.tensor_model_parallel_size <= dp:
+            return 0.0
+        if self._prefill_profile is None:
+            raise ValueError("A mixed dispatch rate requires a prefill step profile for launch counts")
+        return (self._n_dense + self._n_moe) * self._prefill_profile.launches_per_layer * host_us / 1000.0
+
+    def eager_host_work(self, mixed_floor_ms: float) -> tuple[float, int]:
+        """Nominal CPU submission work and layer count for an eager round."""
+        if self._prefill_profile is None:
+            raise ValueError("Eager dispatch overlap requires a prefill step profile")
+        layers = max(1, self._n_dense + self._n_moe)
+        profile = self._prefill_profile
+        host_ms = layers * profile.launches_per_layer * profile.host_us_per_launch / 1000.0
+        return max(host_ms, mixed_floor_ms), layers
+
+    def _profiled_prefill_device_ms(
+        self, forward: PhaseForwardTimes, scale: float, decode_piece: float
+    ) -> float:
+        communication = forward.comm.total_ms
+        compute = max(0.0, forward.total_ms - communication) * scale + self._decode_occupancy_ms()
+        return self._prefill_profile.device_ms(compute, communication, forward.attention_work) + decode_piece
+
+    def _profiled_prefill_step_ms(
+        self, forward: PhaseForwardTimes, scale: float, decode_piece: float = 0.0
+    ) -> float:
+        layers = max(1, self._n_dense + self._n_moe)
+        device = self._profiled_prefill_device_ms(forward, scale, decode_piece)
+        return self._prefill_profile.wall_from_device_ms(layers, device)
 
     def _prefill_rate_scale(self) -> float:
         """Level correction bringing modelled prefill compute onto measurement.
@@ -4193,12 +4270,17 @@ class InferencePerformanceProjector:
         prefill_kv_len: int,
         q_len: int = 1,
         prefill_batch: int = 1,
+        *,
+        device_only: bool = False,
     ) -> float:
         """One scheduler step carrying a prefill chunk plus ``num_decode``
         concurrent decodes (``num_decode == 0`` → a pure prefill-chunk step).
 
         ``prefill_batch`` chunks of ``chunk_tokens`` ride the step together, one
-        per attention-DP rank."""
+        per attention-DP rank. The `device_only` path exposes GPU service before
+        host submission is scheduled by DES."""
+        if device_only and getattr(self, "_prefill_profile", None) is None:
+            raise ValueError("GPU-only step cost requires a prefill step profile")
         penalty = self._mixed_batch_penalty()
         ov = self._decode_step_overhead_ms()
         chunk_tokens = max(1, int(chunk_tokens))
@@ -4237,6 +4319,15 @@ class InferencePerformanceProjector:
                 if many is not None and one is not None:
                     own = self._measured_prefill_tokens_ms(chunk_tokens, prefill_kv_len)
                     prefill_piece = max(own, own + many[0] - one[0])
+            elif pb > 1:
+                own = self._measured_prefill_tokens_ms(chunk_tokens, prefill_kv_len)
+                many = self._forward_times(
+                    pb, chunk_tokens, "prefill", max(1, prefill_kv_len)
+                ).total_ms
+                one = self._forward_times(
+                    1, chunk_tokens, "prefill", max(1, prefill_kv_len)
+                ).total_ms
+                prefill_piece = max(own, own + many - one)
             dec_piece = d_ms * spec
             pp = (
                 self._restore_pp_ms(max(1, num_decode), chunk_tokens)
@@ -4244,21 +4335,46 @@ class InferencePerformanceProjector:
                 else 0.0
             )
             step = (prefill_piece + dec_piece) * (1.0 + penalty) + ov + pp
+            prefill_profile = getattr(self, "_prefill_profile", None)
+            if prefill_profile is not None and not device_only:
+                layers = max(1, self._n_dense + self._n_moe)
+                step = prefill_profile.wall_from_device_ms(layers, step)
             return self._fused_mixed(step, num_decode, q_len, pb, chunk_tokens)
-        prefill_piece = (
-            self._forward_times(pb, chunk_tokens, "prefill", max(1, prefill_kv_len)).total_ms
-            * self._prefill_rate_scale()
+        shared_tp_ar = (
+            self._comm is not None and self._n_moe > 0 and self._comm.uses_prefill_tp_ar_profile
         )
+        if shared_tp_ar:
+            dp = self._comm.attn_dp
+            local_decode_rows = ((num_decode + dp - 1) // dp) * q_len
+            forward = self._forward_times(
+                pb,
+                chunk_tokens,
+                "prefill",
+                max(1, prefill_kv_len),
+                tp_local_decode_rows=local_decode_rows,
+            )
+        else:
+            forward = self._forward_times(pb, chunk_tokens, "prefill", max(1, prefill_kv_len))
+        scale = self._prefill_rate_scale()
         dec_piece = 0.0
         if num_decode > 0:
-            dec_fwd = self._forward_times(num_decode, q_len, "decode", max(1, decode_ctx)).total_ms
+            decode = self._forward_times(num_decode, q_len, "decode", max(1, decode_ctx))
+            dec_fwd = decode.total_ms
             dec_piece = dec_fwd + self._draft_overhead_ms(
                 dec_fwd / max(1, q_len),
                 batch=num_decode,
                 kv_len=max(1, decode_ctx),
                 spec_k=max(0, int(q_len) - 1),
             )
-        step = (prefill_piece + dec_piece) * (1.0 + penalty) + ov
+            if shared_tp_ar:
+                dec_piece -= decode.comm.tp_allreduce_ms
+        if self._prefill_profile is not None:
+            if device_only:
+                step = self._profiled_prefill_device_ms(forward, scale, dec_piece) * (1.0 + penalty)
+                return self._fused_mixed(step, num_decode, q_len, pb, chunk_tokens)
+            step = self._profiled_prefill_step_ms(forward, scale, dec_piece) * (1.0 + penalty)
+            return self._fused_mixed(step, num_decode, q_len, pb, chunk_tokens)
+        step = (forward.total_ms * scale + dec_piece) * (1.0 + penalty) + ov
         step = self._fused_mixed(step, num_decode, q_len, pb, chunk_tokens)
         return max(step, self._launch_latency_floor_ms())
 
