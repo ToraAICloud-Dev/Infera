@@ -396,13 +396,17 @@ def test_the_packed_probe_varies_how_many_sequences_share_a_step(monkeypatch):
     # The floor the difference throws away is recovered as the intercept, which
     # is the check that the slope really is marginal cost and nothing else.
     assert got["implied_fixed_ms"] == pytest.approx(80.0)
-    # One discarded warmup at the widest wave, then each count repeated so its
-    # p99 is a median over waves rather than one draw from the tail.
+    # Discarded warmup at the widest wave plus per-bucket warmup before each
+    # smaller packed count, then each count repeated so its p99 is a median
+    # over waves rather than one draw from the tail.
     assert calls[0][0] == "packed_warmup"
-    assert len(calls) == 1 + 4 * benchmark_serving._PACKED_PROBE_REPEATS
+    measured_calls = [c for c in calls if "_warmup" not in c[0]]
+    warmup_calls = [c for c in calls if "_warmup" in c[0]]
+    assert len(warmup_calls) == 4  # packed_warmup (S=8) + S=1, S=2, S=4 warmups
+    assert len(measured_calls) == 4 * benchmark_serving._PACKED_PROBE_REPEATS
     # Every measured wave is exactly as wide as the point it measures; refilling
     # the loop would put steady-state queueing into the same number.
-    for tag, batch, input_len, num_prompts in calls[1:]:
+    for tag, batch, input_len, num_prompts in measured_calls:
         assert batch == num_prompts and input_len == 1024
 
 
@@ -458,3 +462,127 @@ def test_the_packed_probe_declines_rather_than_measuring_nothing(monkeypatch):
         )
         is None
     )
+
+
+def test_prefill_probe_warms_every_length_and_uses_median_ttft(monkeypatch):
+    """Per-bucket warmup + median TTFT prevents cold-bucket JIT spikes from inverting the curve."""
+    calls = []
+    warmed = set()
+
+    def fake_client(port, args, out_dir, tag, *, batch, input_len, output_len, num_prompts):
+        calls.append((tag, batch, input_len, output_len, num_prompts))
+        true_ttft = 100.0 + 0.025 * input_len
+        if tag.startswith("prefill_warmup_"):
+            warmed.add(input_len)
+            return {"mean_ttft_ms": true_ttft + 5000.0, "median_ttft_ms": true_ttft + 5000.0}
+        assert input_len in warmed, f"measured L={input_len} before warming it"
+        # Simulate one residual outlier inflating mean_ttft_ms at L=1024 while median stays clean.
+        mean_val = true_ttft + (600.0 if input_len == 1024 else 1.0)
+        return {
+            "mean_ttft_ms": mean_val,
+            "median_ttft_ms": true_ttft,
+            "p99_ttft_ms": true_ttft + 5.0,
+        }
+
+    monkeypatch.setattr(benchmark_serving, "_run_client", fake_client)
+
+    args = Namespace(
+        input_len=8192,
+        prefill_anchor_short=1024,
+        prefill_anchor_points=4,
+        prefill_packed_points=0,
+        tp=8,
+        benchmark_gpus=8,
+        server_args="--tensor-parallel-size 1 --data-parallel-size 8",
+    )
+    rate, diag = benchmark_serving.prefill_rate_ms_per_token(0, args, "/tmp")
+
+    assert rate == pytest.approx(0.025)
+    assert diag["ttft_observable"] == "median_ttft_ms"
+    assert diag["warmup_prompts"] == 16  # 2 * dp
+    assert diag["num_prompts"] == 24  # 3 * dp
+    assert "negative_pairs" not in diag
+    assert "jit_spikes" not in diag
+    assert [c[0] for c in calls] == [
+        "prefill_warmup_L1024",
+        "prefill_L1024",
+        "prefill_warmup_L3413",
+        "prefill_L3413",
+        "prefill_warmup_L5803",
+        "prefill_L5803",
+        "prefill_warmup_L8192",
+        "prefill_L8192",
+    ]
+
+
+def test_prefill_probe_flags_residual_jit_spikes(monkeypatch):
+    """A large p99/median ratio in the measured pass is flagged explicitly in diagnostics."""
+
+    def fake_client(port, args, out_dir, tag, *, batch, input_len, output_len, num_prompts):
+        true_ttft = 100.0 + 0.02 * input_len
+        p99 = true_ttft * 4.0 if (tag == "prefill_L1024") else true_ttft * 1.05
+        return {"mean_ttft_ms": true_ttft, "median_ttft_ms": true_ttft, "p99_ttft_ms": p99}
+
+    monkeypatch.setattr(benchmark_serving, "_run_client", fake_client)
+    args = Namespace(
+        input_len=8192,
+        prefill_anchor_short=1024,
+        prefill_anchor_points=4,
+        prefill_packed_points=0,
+        tp=8,
+        benchmark_gpus=8,
+        server_args="",
+    )
+    rate, diag = benchmark_serving.prefill_rate_ms_per_token(0, args, "/tmp")
+    assert rate == pytest.approx(0.02)
+    assert len(diag["jit_spikes"]) == 1
+    assert diag["jit_spikes"][0]["input_len"] == 1024
+
+
+def test_measure_concurrency_warms_batch_before_timing(monkeypatch):
+    """Decode sweep warms each batch concurrency across all DP ranks before measuring ITL."""
+    calls = []
+
+    def fake_client(port, args, out_dir, tag, *, batch, input_len, output_len, num_prompts):
+        calls.append((tag, batch, input_len, output_len, num_prompts))
+        return {"median_itl_ms": 9.44, "mean_tpot_ms": 9.50}
+
+    monkeypatch.setattr(benchmark_serving, "_run_client", fake_client)
+    args = Namespace(
+        input_len=8192,
+        output_len=192,
+        tp=8,
+        benchmark_gpus=8,
+        server_args="--tensor-parallel-size 2 --data-parallel-size 4",
+    )
+    itl = benchmark_serving._measure_concurrency(0, 16, args, "/tmp")
+    assert itl == pytest.approx(9.44)
+    assert calls == [
+        ("c16_warmup", 16, 8192, benchmark_serving._PREFILL_PROBE_OUTPUT_LEN, 16),
+        ("c16", 16, 8192, 192, 16),
+    ]
+
+
+def test_packed_probe_warms_each_bucket_across_dp(monkeypatch):
+    """On DP>1, packed_prefill_probe warms every S bucket with enough waves to hit every rank."""
+    calls = []
+
+    def fake_client(port, args, out_dir, tag, *, batch, input_len, output_len, num_prompts):
+        calls.append((tag, batch, num_prompts))
+        return {"p99_ttft_ms": 100.0 + 0.02 * batch * input_len}
+
+    monkeypatch.setattr(benchmark_serving, "_run_client", fake_client)
+    args = Namespace(
+        prefill_packed_points=4,
+        max_num_batched_tokens=16384,
+        tp=8,
+        benchmark_gpus=8,
+        server_args="--tensor-parallel-size 2 --data-parallel-size 4",
+    )
+    got = benchmark_serving.packed_prefill_probe(0, args, "/tmp", 1024)
+    assert got is not None
+    warmups_by_s = {}
+    for tag, batch, _ in calls:
+        if "warmup" in tag:
+            warmups_by_s[batch] = warmups_by_s.get(batch, 0) + 1
+    assert warmups_by_s == {1: 4, 2: 2, 4: 2, 8: 2}

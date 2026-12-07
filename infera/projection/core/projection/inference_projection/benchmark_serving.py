@@ -546,6 +546,14 @@ def _client_result(path: str, kind: str) -> dict:
     return json.loads(lines[-1])
 
 
+def _anchor_dp_size(args) -> int:
+    """Attention-DP rank count the server under test is running with."""
+    server_args = getattr(args, "server_args", "") or ""
+    tp = int(getattr(args, "benchmark_gpus", 0) or getattr(args, "tp", 1) or 1)
+    dp = _attention_dp_from_server_args(server_args, tp=max(1, tp))
+    return max(1, int(dp or 1))
+
+
 def _measure_concurrency(port: int, batch: int, args, out_dir: str) -> float:
     """Unblocked decode step in ms at ``batch`` concurrent requests.
 
@@ -585,6 +593,17 @@ def _measure_concurrency(port: int, batch: int, args, out_dir: str) -> float:
     ``batch`` requests generating ``output_len`` tokens yields
     ``batch * (output_len - 1)`` inter-token gaps, 1023 of them even at batch 1.
     """
+    dp = _anchor_dp_size(args)
+    _run_client(
+        port,
+        args,
+        out_dir,
+        f"c{batch}_warmup",
+        batch=batch,
+        input_len=args.input_len,
+        output_len=_PREFILL_PROBE_OUTPUT_LEN,
+        num_prompts=max(batch, dp),
+    )
     doc = _run_client(
         port,
         args,
@@ -810,6 +829,7 @@ def packed_prefill_probe(port: int, args, out_dir: str, length: int) -> dict | N
         )
         return None
 
+    dp = _anchor_dp_size(args)
     _run_client(
         port,
         args,
@@ -822,6 +842,25 @@ def packed_prefill_probe(port: int, args, out_dir: str, length: int) -> dict | N
     )
     pts = []
     for s in counts:
+        # Warm each packed sequence-count bucket across all DP ranks before
+        # timing it: warming only counts[-1] leaves smaller packed shapes cold,
+        # which triggered multi-second JIT spikes on S=2 and discarded the
+        # entire packed probe.
+        min_waves = 2 if dp > 1 else 1
+        needed_waves = max(min_waves, (dp + s - 1) // s)
+        if s == counts[-1]:
+            needed_waves = max(0, needed_waves - 1)
+        for w in range(needed_waves):
+            _run_client(
+                port,
+                args,
+                out_dir,
+                f"packed_S{s}_warmup{w}",
+                batch=s,
+                input_len=length,
+                output_len=_PREFILL_PROBE_OUTPUT_LEN,
+                num_prompts=s,
+            )
         # The wave has to be exactly ``s`` requests for its last first-token to
         # mean "this wave's prefill is done" -- refilling the loop would put
         # steady-state queueing into the same number. That caps the sample
@@ -930,30 +969,37 @@ def prefill_rate_ms_per_token(port: int, args, out_dir: str) -> tuple:
     than anchoring on noise.
     """
     lengths = prefill_probe_lengths(args)
-    # Discarded warmup at the longest length before anything is recorded.
+    dp = _anchor_dp_size(args)
+    warmup_prompts = max(2, 2 * dp)
+    measure_prompts = max(_PREFILL_PROBE_PROMPTS, 3 * dp)
+    # Warm every probed length across every DP rank before timing it, and read
+    # median TTFT rather than mean TTFT.
     #
-    # Without it the first measured point pays for one-time work the others do
-    # not -- graph capture and JIT for the largest prompt shape it has seen --
-    # and since the probe walks lengths shortest-first that cost lands on the
-    # shortest prompt. The difference then reads as prefill getting *cheaper*
-    # with more tokens: a GLM-5.2-MXFP4 harvest recorded 284.51 ms at 4096
-    # tokens against 193.04 at 6144, giving a negative slope, and the rate was
-    # correctly rejected -- leaving that model's TTFT on the analytical
-    # roofline, which is where its error came from. Warming at the longest
-    # length covers every shorter one, so a single extra client run fixes it.
-    _run_client(
-        port,
-        args,
-        out_dir,
-        "prefill_warmup",
-        batch=1,
-        input_len=max(lengths),
-        output_len=_PREFILL_PROBE_OUTPUT_LEN,
-        num_prompts=_PREFILL_PROBE_PROMPTS,
-    )
-    print(f"[inferasim:Inference:Serving] prefill warmup at L={max(lengths)} complete (discarded)")
+    # Warming only max(lengths) does not cover shorter shape-bucketed Triton /
+    # AITER / Inductor kernels: on MI355X vLLM DeepSeek-V4.1-Flash, L=1024 and
+    # L=3413 triggered 0.8-6.5 s first-call JIT compiles even after L=8192 was
+    # warmed, flipping mean_ttft_ms negative and disabling prefill calibration.
+    # Scaling warmup and sample counts with DP ensures all DP ranks are warm
+    # before timed samples begin.
     pts = []
+    point_records = []
+    jit_spikes = []
+    ttft_observable = "median_ttft_ms"
     for length in lengths:
+        _run_client(
+            port,
+            args,
+            out_dir,
+            f"prefill_warmup_L{length}",
+            batch=1,
+            input_len=length,
+            output_len=_PREFILL_PROBE_OUTPUT_LEN,
+            num_prompts=warmup_prompts,
+        )
+        print(
+            f"[inferasim:Inference:Serving] prefill warmup at L={length} "
+            f"({warmup_prompts} prompts, dp={dp}) complete (discarded)"
+        )
         doc = _run_client(
             port,
             args,
@@ -962,11 +1008,49 @@ def prefill_rate_ms_per_token(port: int, args, out_dir: str) -> tuple:
             batch=1,
             input_len=length,
             output_len=_PREFILL_PROBE_OUTPUT_LEN,
-            num_prompts=_PREFILL_PROBE_PROMPTS,
+            num_prompts=measure_prompts,
         )
-        ttft = float(doc["mean_ttft_ms"])
+        med = doc.get("median_ttft_ms")
+        raw_mean = doc.get("mean_ttft_ms")
+        p99 = doc.get("p99_ttft_ms")
+        if med is None:
+            ttft_observable = "mean_ttft_ms"
+            ttft = float(raw_mean)
+        else:
+            ttft = float(med)
         pts.append((length, ttft))
-        print(f"[inferasim:Inference:Serving] prefill probe L={length} TTFT={ttft:.2f}ms")
+        rec = {
+            "input_len": length,
+            # Keep ``mean_ttft_ms`` key populated with the selected warm TTFT
+            # for downstream readers (e.g. pareto.py) while recording the raw
+            # mean, median, and p99 explicitly.
+            "mean_ttft_ms": ttft,
+        }
+        if med is not None:
+            rec["median_ttft_ms"] = float(med)
+        if raw_mean is not None:
+            rec["raw_mean_ttft_ms"] = float(raw_mean)
+        if p99 is not None:
+            rec["p99_ttft_ms"] = float(p99)
+        point_records.append(rec)
+        detail = ""
+        if med is not None and raw_mean is not None:
+            p99_str = f", p99={float(p99):.2f}ms" if p99 is not None else ""
+            detail = f" (median={float(med):.2f}ms, mean={float(raw_mean):.2f}ms{p99_str})"
+        print(f"[inferasim:Inference:Serving] prefill probe L={length} TTFT={ttft:.2f}ms{detail}")
+        if p99 is not None and ttft > 0.0 and float(p99) > 2.5 * ttft:
+            spike = {
+                "input_len": length,
+                "median_ttft_ms": ttft,
+                "p99_ttft_ms": float(p99),
+                "ratio": round(float(p99) / ttft, 2),
+            }
+            jit_spikes.append(spike)
+            print(
+                f"[inferasim:Inference:Serving] WARNING: prefill probe L={length} "
+                f"p99 TTFT ({float(p99):.1f}ms) is {spike['ratio']:.2f}x median "
+                f"({ttft:.1f}ms) -- possible residual JIT or tail spike."
+            )
 
     # Every adjacent pair is its own estimate of the slope; consistency between
     # them is the evidence that the cancelled terms really were constant.
@@ -988,10 +1072,12 @@ def prefill_rate_ms_per_token(port: int, args, out_dir: str) -> tuple:
 
     diag = {
         "method": "ttft difference across prompt lengths",
+        "ttft_observable": ttft_observable,
         "concurrency": 1,
         "output_len": _PREFILL_PROBE_OUTPUT_LEN,
-        "num_prompts": _PREFILL_PROBE_PROMPTS,
-        "points": [{"input_len": x, "mean_ttft_ms": y} for x, y in pts],
+        "warmup_prompts": warmup_prompts,
+        "num_prompts": measure_prompts,
+        "points": point_records,
         "pairwise_ms_per_token": pairwise,
         "ms_per_token": rate,
         # What the constant terms actually came to, as a sanity read: the
@@ -999,6 +1085,8 @@ def prefill_rate_ms_per_token(port: int, args, out_dir: str) -> tuple:
         # away. A negative one means the probes were not on a straight line.
         "implied_fixed_ms": mean_y - rate * mean_x,
     }
+    if jit_spikes:
+        diag["jit_spikes"] = jit_spikes
     curve = _fit_prefill_curve(pts)
     if curve:
         diag["curve_fit"] = curve
